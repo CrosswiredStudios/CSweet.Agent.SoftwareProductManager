@@ -4523,7 +4523,7 @@ Do not claim that roles are approved, sourced, or hired, and do not invoke an ac
                 ChatOptions = await runtimeContext.Platform.Calendar.WithToolsAsync(new ChatOptions
                 {
                     Instructions = AgentInteractionInstructions.Compose(
-                        baseInstructions, interaction),
+                        CSweet.Agent.SDK.DeliveryInstructions.Overview + "\n" + baseInstructions, interaction),
                     Tools = tools,
                     Reasoning = new ReasoningOptions
                     {

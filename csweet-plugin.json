@@ -16,7 +16,7 @@
   },
   "id": "com.csweet.product-manager",
   "name": "Maya Patel",
-  "version": "4.2.2",
+  "version": "4.3.0",
   "publisher": {
     "id": "com.csweet",
     "name": "C-Sweet"
@@ -1398,6 +1398,7 @@
     }
   ],
   "requires": [
+    {"name": "platform.pipeline.read.v1", "scope": "organization", "purpose": "Check pipeline status and environment evidence in assigned projects.", "modelVisible": false},
     {
       "name": "platform.project-assignment.read.v1",
       "scope": "organization",
