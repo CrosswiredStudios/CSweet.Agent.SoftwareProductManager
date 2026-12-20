@@ -1,7 +1,9 @@
 # C-Sweet Software Product Manager
 
+[Version 4.3.1](releases/4.3.1.md) uses Agent SDK 5.66.0 to retry transient lease renewal failures within the confirmed lease.
+
 First-party Software Product Manager agent for C-Sweet, built on `CSweet.Agent.SDK` 5.0.2 and manifest protocol v2.
-The agent package version is `4.3.0`.
+The agent package version is `4.3.1`.
 
 The configured-model lifecycle matrix is defined in
 [`evals/product-manager-lifecycle.v1.json`](evals/product-manager-lifecycle.v1.json) and must run
