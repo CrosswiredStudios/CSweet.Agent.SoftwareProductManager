@@ -1,3 +1,4 @@
+using CSweet.Agent.Testing;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CSweet.Agent.SDK;
@@ -64,6 +65,8 @@ public sealed class ProductManagerProfileTests
         var result = await agent.HandleCoordinationTurnAsync(request, context, CancellationToken.None);
 
         Assert.Equal(AgentCoordinationDispositions.Completed, result.Disposition);
+        Assert.Contains("Creative Direction documents are ready",result.Content);
+        Assert.Contains("Approved detailed game-design package",result.Content);
         Assert.NotNull(written);
         Assert.Equal("product-manager.game-vision-charter", written!.StateKey);
         Assert.Equal(digest, written.DecisionFingerprint);
@@ -270,7 +273,7 @@ public sealed class ProductManagerProfileTests
             "src",
             "CSweet.Agent.SoftwareProductManager",
             "CSweet.Agent.SoftwareProductManager.csproj"));
-        Assert.Contains("CSweet.Agent.SDK\" Version=\"5.66.0", project, StringComparison.Ordinal);
+        Assert.Contains("CSweet.Agent.SDK\" Version=\"5.68.0", project, StringComparison.Ordinal);
         Assert.Contains("<ProjectReference", project, StringComparison.Ordinal);
         Assert.Contains($"<Version>{ProductManagerProfile.Version}</Version>", project, StringComparison.Ordinal);
     }
@@ -760,8 +763,10 @@ What level of prototype fidelity are we aiming for?
         Assert.Contains("exactly one focused blocking decision", prompt, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task SpecializedGameArchitectSlot_IsFilledByCanonicalSoftwareArchitectExactlyOnce()
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("I’m onboarded and ready to begin working with you on the product plan and kanban backlog.")]
+    [InlineData("Ya puedo participar en la planificación.")]
+    public async Task SpecializedGameArchitectSlot_IsFilledByCanonicalSoftwareArchitectExactlyOnce(string reply)
     {
         var organizationId = Guid.NewGuid();
         var teamId = Guid.NewGuid();
@@ -837,7 +842,7 @@ What level of prototype fidelity are we aiming for?
             ], null, null, 0);
         var readiness = new CommunicationMessage(
             readinessMessageId, 1, chatId, architectId, "Software Architect", "Agent",
-            "I’m onboarded and ready to begin working with you on the product plan and kanban backlog.",
+            reply,
             DateTimeOffset.UtcNow.AddMinutes(-5), readinessTurnId);
         AddPersonalTodoItemRequest? addedCommitment = null;
         var commitment = new PersonalTodoItem(
@@ -964,29 +969,26 @@ What level of prototype fidelity are we aiming for?
         var review = new AgentAttentionReviewContext(
             Guid.NewGuid(), now, now.AddMinutes(5), AgentAttentionReasons.Recovered);
 
-        await agent.HandleEventAsync(
-            new AgentEventEnvelope(
+        var host = new AgentTestHost(agent, runtime, businessId: organizationId.ToString("D"),
+            installationId: productManagerInstallationId.ToString("D"));
+        var delivered = await host.DeliverEventAsync(ProductManagerProfile.UserMessageReceivedEvent,
+            new CommunicationMessageReceivedEvent(
                 Guid.NewGuid(),
-                Guid.NewGuid(),
-                ProductManagerProfile.UserMessageReceivedEvent,
-                JsonSerializer.SerializeToElement(new CommunicationMessageReceivedEvent(
-                    Guid.NewGuid(),
-                    chatId.ToString("D"),
-                    architectId.ToString("D"),
-                    readiness.Content,
-                    new Dictionary<string, string>
-                    {
-                        [CommunicationMessageContextKeys.SenderEmployeeType] = "Agent",
-                        [CommunicationMessageContextKeys.SenderOrganizationUserId] = architectId.ToString("D"),
-                        [CommunicationMessageContextKeys.SenderRole] = "Software Architect",
-                        [CommunicationMessageContextKeys.SenderDisplayName] = "Software Architect"
-                    },
-                    readinessMessageId,
-                    1,
-                    readinessTurnId)),
-                now),
-            context,
-            CancellationToken.None);
+                chatId.ToString("D"),
+                architectId.ToString("D"),
+                readiness.Content,
+                new Dictionary<string, string>
+                {
+                    [CommunicationMessageContextKeys.SenderEmployeeType] = "Agent",
+                    [CommunicationMessageContextKeys.SenderOrganizationUserId] = architectId.ToString("D"),
+                    [CommunicationMessageContextKeys.SenderRole] = "Software Architect",
+                    [CommunicationMessageContextKeys.SenderDisplayName] = "Software Architect"
+                },
+                readinessMessageId,
+                1,
+                readinessTurnId), Guid.NewGuid());
+        Assert.True(delivered.Succeeded, delivered.Error);
+        Assert.Equal(1, requeueCount);
         await agent.HandleAttentionReviewAsync(review, context, CancellationToken.None);
         var firstResult = await agent.HandlePersonalTodoAsync(commitment!, context, CancellationToken.None);
         var replayResult = await agent.HandlePersonalTodoAsync(commitment!, context, CancellationToken.None);
@@ -1427,7 +1429,9 @@ Facts vs. inference: the pattern catalog says we should validate first. The stru
             runtime.CreateContext(), CancellationToken.None);
 
         Assert.Equal(AgentCoordinationDispositions.Continue, second.Disposition);
-        Assert.Contains("Stories", second.Content, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(ArchitecturePlanningArtifactTypes.ArchitectureBrief, second.Artifact!.Type);
+        Assert.DoesNotContain("I approve", second.Content);
+        Assert.Contains(ArchitecturePlanningArtifactTypes.DesignProposal, second.Content);
 
         var third = await agent.HandleCoordinationTurnAsync(
             new AgentCoordinationTurnRequest(
@@ -1449,7 +1453,97 @@ Facts vs. inference: the pattern catalog says we should validate first. The stru
             runtime.CreateContext(), CancellationToken.None);
 
         Assert.Equal(AgentCoordinationDispositions.Continue, third.Disposition);
-        Assert.Contains("Task decomposition", third.Content, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("design", third.Artifact!.Payload.GetProperty("stage").GetString());
+        Assert.DoesNotContain("I approve", third.Content);
+        Assert.Contains("requirementTraceability", third.Content);
+    }
+
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("Epic proposal: plan")]
+    [InlineData("Story and sprint proposal: ready")]
+    [InlineData("Allez-y !")]
+    [InlineData("La segunda página está lista.", true)]
+    public async Task Independent_architect_receives_explicit_requirements_before_approval(string content, bool resumePage = false)
+    {
+        var productManagerId = Guid.NewGuid();
+        var architectId = Guid.NewGuid();
+        var boardId = Guid.NewGuid();
+        var columnId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var planKey = $"coordination-{sessionId:N}";
+        var board = new WorkBoardSummary(
+            boardId, "Product Delivery", "Approved board", false, false, 5, [])
+        { ManagerOrganizationUserId = productManagerId };
+        var epics = new[]
+        {
+            new WorkItem(Guid.NewGuid(), columnId, null, null, WorkItemKinds.Epic,
+                "[EPIC-01] Product Delivery", "Outcome", WorkStatuses.Backlog,
+                WorkPriorities.High, null, 1, 1, null),
+            new WorkItem(Guid.NewGuid(), columnId, null, null, WorkItemKinds.Epic,
+                "[EPIC-02] Product Delivery Validation", "Evidence", WorkStatuses.Backlog,
+                WorkPriorities.High, null, 2, 1, null)
+        };
+        var runtime = new AgentTestRuntime()
+            .RegisterCapability<WorkBoardListRequest, IReadOnlyList<WorkBoardSummary>>(
+                WorkBoardCapabilities.Read, (_, _) => Task.FromResult<IReadOnlyList<WorkBoardSummary>>([board]))
+            .RegisterCapability<WorkBoardReference, WorkBoardDetail>(
+                WorkItemCapabilities.Read, (_, _) => Task.FromResult(new WorkBoardDetail(
+                    board, [new WorkBoardColumn(columnId, "Backlog", "Backlog", 1, "Pull", null)], epics)));
+        var self = new AgentCoordinationParticipant(
+            productManagerId, Guid.NewGuid(), "Product Manager", "Software Product Manager");
+        var architect = new AgentCoordinationParticipant(
+            architectId, Guid.NewGuid(), "Architect", "Software Architect");
+        runtime.RegisterCapability<TeamRosterRequest, TeamRosterResponse>(
+            PlatformCapabilities.TeamRosterRead, (_, _) => Task.FromResult(new TeamRosterResponse(null)));
+        var replies = new List<RespondToAgentCoordinationRequest>();
+        runtime.RegisterCapability<RespondToAgentCoordinationRequest, AgentCoordinationSession>(
+            CommunicationCapabilities.CoordinationRespond, (reply, _) =>
+            {
+                replies.Add(reply);
+                return Task.FromResult(new AgentCoordinationSession(sessionId, Guid.NewGuid(), Guid.NewGuid(),
+                    Guid.NewGuid(), Guid.NewGuid(), self, architect, "Planning", "Ship", ["Release works"],
+                    AgentCoordinationStatuses.Active, 2, 2, architectId, false, null,
+                    DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, []));
+            });
+        var transcript = new List<AgentCoordinationTurn>();
+        if (resumePage)
+        {
+            var digest = new string('a',64);
+            var brief = new IncrementalProductBrief(boardId,planKey,"Ship",["Release"],["Release works"],
+                new("EPIC-01","Product Delivery","Outcome",["Release works"]),ArchitecturePlanningStages.Tasks,
+                new("STORY-01","Deliver","Outcome",["Release"],["Release works"],[],"SPRINT-01",1,"Deliver"),2)
+                { ApprovedDesignDigest = digest, Constraints = ["Offline only"] };
+            void Own(string type,object payload) => transcript.Add(new(Guid.NewGuid(),transcript.Count,productManagerId,
+                "Continue","Planning",DateTimeOffset.UtcNow,new(type,"1.0",planKey,1,true,
+                    JsonSerializer.SerializeToElement(payload,JsonSerializerOptions.Web),digest)));
+            Own(IncrementalPlanningArtifactTypes.ArchitectureDecision,
+                new ProductArchitectureDecision(planKey,digest,"approved","Reviewed",1));
+            Own(IncrementalPlanningArtifactTypes.ArchitectureBrief,brief);
+        }
+        transcript.Add(new(Guid.NewGuid(),transcript.Count,architectId,"Continue",content,DateTimeOffset.UtcNow));
+        var request = new AgentCoordinationTurnRequest(sessionId, transcript.Count, transcript.Count, "Planning", "Ship", ["Release works"],
+            self, architect, false, transcript);
+        var agent = new ProductManagerAgent(NullLogger<ProductManagerAgent>.Instance,
+            new ProductManagerOrchestrator(NullLogger<ProductManagerOrchestrator>.Instance));
+        var delivery = await new AgentTestHost(agent, runtime, installationId: self.AgentInstallationId.ToString())
+            .DeliverCoordinationTurnAsync(request);
+        Assert.True(delivery.Succeeded, delivery.Error);
+        var actual = Assert.Single(replies);
+        Assert.Equal("product-management.architecture-brief.v2", actual.Artifact!.Type);
+        if (resumePage)
+        {
+            Assert.Equal("tasks",actual.Artifact.Payload.GetProperty("stage").GetString());
+            Assert.Equal(2,actual.Artifact.Payload.GetProperty("pageOrdinal").GetInt32());
+            Assert.Contains("Offline only",actual.Artifact.Payload.GetRawText());
+            Assert.Contains("verificationEvidence",actual.Content);
+            Assert.Contains("pageOrdinal",actual.Content);
+            return;
+        }
+        Assert.Equal("design", actual.Artifact.Payload.GetProperty("stage").GetString());
+        Assert.Contains("software-architecture.design-proposal.v1", actual.Content);
+        Assert.Contains("failureModes", actual.Content);
+        Assert.Contains("requirementTraceability", actual.Content);
+        Assert.DoesNotContain("I approve", actual.Content);
     }
 
     [Fact]
