@@ -941,6 +941,7 @@ I’ll own product scope, priorities, requirements, acceptance criteria, publica
 activation. I created the outcome Epics in Backlog. Start by producing the complete technical design
 for exact-digest approval. After approval, propose sprint-grouped Stories and junior-ready Task pages.
 Keep all tickets in Backlog and leave dates, estimates, repository details, and assignments unset until authoritative.
+{RequestFor(ArchitecturePlanningStages.Design)}
 """;
         var hub = await context.Platform.Communication.ReadHubAsync(cancellationToken);
         var direct = hub.Chats.SingleOrDefault(x => x.IsDirect &&
@@ -1389,12 +1390,6 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
         left.OrderBy(x => x.StageKey, StringComparer.Ordinal).Select(AssignmentIdentity)
             .SequenceEqual(right.OrderBy(x => x.StageKey, StringComparer.Ordinal).Select(AssignmentIdentity));
 
-    private static bool IsArchitectReadinessMessage(string content) =>
-        content.Contains("ready", StringComparison.OrdinalIgnoreCase) &&
-        (content.Contains("onboard", StringComparison.OrdinalIgnoreCase) ||
-         content.Contains("begin", StringComparison.OrdinalIgnoreCase) ||
-         content.Contains("start", StringComparison.OrdinalIgnoreCase));
-
     private static bool IsRecoverablePlanningFailure(string? summary) =>
         !string.IsNullOrWhiteSpace(summary) &&
         (summary.Contains("work.sprint.read", StringComparison.OrdinalIgnoreCase) ||
@@ -1604,7 +1599,31 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
     private static string LimitPlanningTitle(string value, int maximum) =>
         value.Length <= maximum ? value : value[..maximum].TrimEnd();
 
-    public override Task<AgentCoordinationTurnResult> HandleCoordinationTurnAsync(
+    private static readonly string[] DesignFields =
+        ["components", "decisions", "qualityAttributes", "failureModes", "rollbackPlan", "requirementTraceability"];
+
+    private static string RequestFor(string stage) => (stage switch
+    {
+        ArchitecturePlanningStages.Design =>
+            $"Return {IncrementalPlanningArtifactTypes.DesignProposal} with this planKey and boardId, revision, impactSummary and sourceRevisions. " +
+            $"Include {string.Join(", ", DesignFields)} in design. List any blockingQuestions. " +
+            "Stories and Task decomposition follow approval of the exact design.",
+        ArchitecturePlanningStages.Stories =>
+            $"Return {IncrementalPlanningArtifactTypes.StoryProposalV2} for the requested planKey and epicKey with stories, sprint groupings, " +
+            "risks, sourceRevisions and approvedDesignDigest. Each Story has key, title, outcome, requirements, acceptanceCriteria, " +
+            "dependencies, sprintKey, sprintOrdinal and sprintGoal. Map every approved requirement verbatim to its Story.",
+        ArchitecturePlanningStages.Tasks =>
+            $"Return {IncrementalPlanningArtifactTypes.TaskProposalV2} for this planKey, storyKey and approvedDesignDigest. " +
+            "Match pageOrdinal and isFinalPage to the envelope. Send one to eight tasks per page, each with key, title, purpose, " +
+            "requirements, affectedBoundary, technicalConstraints, dependencies, edgeCases, testExpectations, verificationEvidence " +
+            "and definitionOfDone. Publish only when requested. Include implementation, interfaces, tests, migration and rollback " +
+            "guidance where applicable. Give each published ticket a description, requirements, acceptance criteria and constraints. " +
+            "Keep tickets unassigned, unestimated and undated in Backlog with the parent Story's planned sprint.",
+        _ => throw new InvalidOperationException($"Unsupported planning stage {stage}.")
+    }) + $" For missing product direction return {IncrementalPlanningArtifactTypes.QuestionV2} with planKey, stage, scopeKey, " +
+        "sourceRevisions and questions (id, question, rationale, decisionDomain).";
+
+    public override async Task<AgentCoordinationTurnResult> HandleCoordinationTurnAsync(
         AgentCoordinationTurnRequest request,
         AgentRuntimeContext context,
         CancellationToken cancellationToken)
@@ -1612,11 +1631,19 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
         var latestArtifact = request.Transcript.OrderByDescending(x => x.Ordinal)
             .Select(x => x.Artifact).FirstOrDefault(x => x is not null);
         if (latestArtifact?.Type == "project-manager-setup.v1")
-            return HandleProjectSetupAsync(latestArtifact, context, cancellationToken);
-        return latestArtifact is not null && string.Equals(
-                latestArtifact.Type, "creative-direction.game-vision-brief.v1", StringComparison.Ordinal)
-            ? HandleGameVisionBriefAsync(request, latestArtifact, context, cancellationToken)
-            : HandleIncrementalCoordinationAsync(request, context, cancellationToken);
+            return await HandleProjectSetupAsync(latestArtifact, context, cancellationToken);
+        if (latestArtifact?.Type == "creative-direction.game-vision-brief.v1")
+            return await HandleGameVisionBriefAsync(request, latestArtifact, context, cancellationToken);
+        var reply = await HandleIncrementalCoordinationAsync(request, context, cancellationToken);
+        var directive = reply.Artifact?.Type switch
+        {
+            IncrementalPlanningArtifactTypes.ArchitectureBrief =>
+                reply.Artifact.Payload.Deserialize<IncrementalProductBrief>(IncrementalJsonOptions),
+            IncrementalPlanningArtifactTypes.ArchitectureDecision =>
+                reply.Artifact.Payload.Deserialize<ProductArchitectureDecision>(IncrementalJsonOptions)?.NextDirective,
+            _ => null
+        };
+        return directive is null ? reply : reply with { Content = $"{reply.Content} {RequestFor(directive.Stage)}" };
     }
 
     private static async Task<AgentCoordinationTurnResult> HandleGameVisionBriefAsync(
@@ -1675,7 +1702,8 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
         var acknowledgement = new GameVisionAcknowledgementContract(
             brief.AcceptedPitchDigest, true, [], DateTimeOffset.UtcNow);
         return AgentCoordinationTurnResult.Completed(
-            $"I acknowledge accepted game vision `{brief.AcceptedPitchDigest}` as the authoritative product charter and found no handoff blockers.",
+            $"I acknowledge accepted game vision `{brief.AcceptedPitchDigest}` as the authoritative product charter and found no handoff blockers. " +
+            CreativeDocumentRequest + " " + ApprovedPackageRequest,
             new AgentCoordinationArtifactSubmission(
                 "product-management.game-vision-acknowledgement.v1",
                 "1.0",
@@ -1701,11 +1729,7 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
         if (request.IsFinalization)
             return AgentCoordinationTurnResult.Completed(
                 $"Product collaboration finalized. {latest?.Content ?? request.Objective}");
-        if (latest?.Artifact is null && latest is not null &&
-            (latest.Content.StartsWith("Epic proposal:", StringComparison.OrdinalIgnoreCase) ||
-             latest.Content.StartsWith("Story and sprint proposal:", StringComparison.OrdinalIgnoreCase)))
-            return await HandleLegacyCoordinationTurnAsync(request, context, cancellationToken);
-
+        // Free text never substitutes for a proposal. Reissue the current typed request below.
         var boards = await context.Platform.Work.ListBoardsAsync(
             new WorkBoardListRequest(IncludeArchived: false), cancellationToken);
         var board = boards.SingleOrDefault(x => x.ManagerOrganizationUserId == request.Self.OrganizationUserId)
@@ -1731,16 +1755,35 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
         var epics = await EnsureIncrementalOutcomeEpicsAsync(
             board.Id, board.Name, planKey, productGoal, requirements, acceptance,
             context, cancellationToken);
-        var approvedDecision = request.Transcript.OrderByDescending(x => x.Ordinal)
+        var approvedDecision = request.Transcript
+            .Where(x => x.SpeakerOrganizationUserId == request.Self.OrganizationUserId)
+            .OrderByDescending(x => x.Ordinal)
             .Select(x => x.Artifact)
             .Where(x => x?.Type == IncrementalPlanningArtifactTypes.ArchitectureDecision)
             .Select(x => x!.Payload.Deserialize<ProductArchitectureDecision>(IncrementalJsonOptions))
-            .FirstOrDefault(x => x is not null &&
+            .FirstOrDefault(x => x is not null && x.PlanKey == planKey &&
                 string.Equals(x.Decision, "approved", StringComparison.OrdinalIgnoreCase));
         var approvedDesignDigest = approvedDecision?.DesignDigest;
 
         if (latest?.Artifact is not { } artifact)
         {
+            // Re-send the exact manager directive, including any page cursor, before
+            // reconstructing a stage from a partial transcript. Free text cannot advance it.
+            var previous = request.Transcript.Where(turn => turn.SpeakerOrganizationUserId == request.Self.OrganizationUserId)
+                .OrderByDescending(turn => turn.Ordinal).FirstOrDefault()?.Artifact;
+            var retained = previous?.Type switch
+            {
+                IncrementalPlanningArtifactTypes.ArchitectureBrief => seedBrief,
+                IncrementalPlanningArtifactTypes.ArchitectureDecision =>
+                    previous.Payload.Deserialize<ProductArchitectureDecision>(IncrementalJsonOptions)?.NextDirective,
+                _ => null
+            };
+            if (retained is not null && retained.BoardId == board.Id && retained.PlanKey == planKey &&
+                (retained.Stage == ArchitecturePlanningStages.Design ||
+                 retained.Stage is ArchitecturePlanningStages.Stories or ArchitecturePlanningStages.Tasks &&
+                 !string.IsNullOrWhiteSpace(approvedDesignDigest) && retained.ApprovedDesignDigest == approvedDesignDigest))
+                return AgentCoordinationTurnResult.Continue("Please return the requested proposal for the current stage.",
+                    CreateBriefArtifact(retained));
             if (string.IsNullOrWhiteSpace(approvedDesignDigest))
                 return AgentCoordinationTurnResult.Continue(
                     "I persisted the approved outcome Epics. Produce the complete technical design for exact-digest approval before Story planning.",
@@ -1774,7 +1817,7 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
             if (proposal.BoardId != board.Id || !string.Equals(proposal.PlanKey, planKey, StringComparison.Ordinal) ||
                 string.IsNullOrWhiteSpace(artifact.Digest))
                 throw new InvalidOperationException("The architecture design proposal does not match the approved product brief.");
-            var required = new[] { "components", "decisions", "qualityAttributes", "failureModes", "rollbackPlan", "requirementTraceability" };
+            var required = DesignFields;
             var missing = proposal.Design.ValueKind != JsonValueKind.Object
                 ? required
                 : required.Where(name => !proposal.Design.TryGetProperty(name, out _)).ToArray();
@@ -2147,146 +2190,6 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
     private static bool ContainsAny(string value, params string[] candidates) =>
         candidates.Any(candidate => value.Contains(candidate, StringComparison.OrdinalIgnoreCase));
 
-    private async Task<AgentCoordinationTurnResult> HandleLegacyCoordinationTurnAsync(
-        AgentCoordinationTurnRequest request,
-        AgentRuntimeContext context,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        await WakePlanningCommitmentAsync(null, context, cancellationToken);
-        var latest = request.Transcript.OrderByDescending(x => x.Ordinal).FirstOrDefault();
-        if (request.IsFinalization)
-            return AgentCoordinationTurnResult.Completed(
-                $"Product collaboration finalized. {latest?.Content ?? request.Objective}");
-
-        if (latest is null || latest.SpeakerOrganizationUserId == request.Self.OrganizationUserId)
-            return AgentCoordinationTurnResult.Continue(
-                "Please begin with an Epic proposal that covers the approved customer and product outcomes.");
-        if (latest.Content.StartsWith("Focused product question:", StringComparison.OrdinalIgnoreCase))
-            return AgentCoordinationTurnResult.Blocked(latest.Content);
-        if (latest.Content.StartsWith("Epic proposal:", StringComparison.OrdinalIgnoreCase))
-        {
-            return AgentCoordinationTurnResult.Continue(
-                "I approve the outcome-Epic direction against the product goal. Now propose the Stories, " +
-                "dependency order, and planned sprint groupings that cover every approved requirement.");
-        }
-        if (latest.Content.StartsWith("Story and sprint proposal:", StringComparison.OrdinalIgnoreCase))
-        {
-            return AgentCoordinationTurnResult.Continue(
-                "I approve the Story scope, priorities, acceptance boundaries, and planned sprint grouping. " +
-                "Complete the technical Task decomposition for every Story, including failure behavior and verification evidence, then return it for publication approval.");
-        }
-        if (!latest.Content.StartsWith("Task decomposition complete:", StringComparison.OrdinalIgnoreCase))
-        {
-            // Older Architect versions returned a generic readiness statement at ordinal one.
-            // Recover the same durable session by requesting the first missing business stage.
-            return AgentCoordinationTurnResult.Continue(
-                "Let’s start the product plan with the outcome Epics. Propose concise Epics that collectively cover the approved goal and success criteria.");
-        }
-
-        try
-        {
-            var boards = await context.Platform.Work.ListBoardsAsync(
-                new WorkBoardListRequest(IncludeArchived: false), cancellationToken);
-            var managed = boards.Where(x =>
-                x.ManagerOrganizationUserId == request.Self.OrganizationUserId).ToList();
-            var board = managed.Count == 1 ? managed[0] : boards.Count == 1 ? boards[0] : null;
-            if (board is null)
-            {
-                var reason = boards.Count == 0
-                    ? "No approved active product-team board exists. Board creation remains behind the existing team-approval gate."
-                    : "More than one active board is eligible, so the authoritative manager must identify the intended product-team board.";
-                return AgentCoordinationTurnResult.Blocked(reason);
-            }
-
-            var session = await context.Platform.Communication.ReadCoordinationAsync(
-                request.SessionId, cancellationToken);
-            var design = await context.Platform.InvokeAsync<ArchitectureDesignRequest, JsonElement>(
-                ProductManagerProfile.SoftwareArchitectureDesignCapability,
-                new ArchitectureDesignRequest(
-                    board.Id,
-                    request.Objective,
-                    [request.Objective],
-                    request.SuccessCriteria,
-                    $"delivery-planning:{request.SessionId:N}:design",
-                    Constraints: request.Transcript
-                        .OrderBy(x => x.Ordinal)
-                        .Select(x => x.Content)
-                        .ToArray(),
-                    SourceConversationId: session.ConversationId),
-                cancellationToken);
-            if (TryReadFirstBlockingQuestion(design, out var blockingQuestion))
-                return AgentCoordinationTurnResult.Blocked(blockingQuestion);
-
-            var existingSprints = await context.Platform.Work.ListSprintsAsync(board.Id, cancellationToken);
-            var source = new AssistantCapabilityInput(
-                Settings.GetGuid("llmProviderId") ?? Guid.Empty,
-                session.ConversationId.ToString("D"),
-                request.Objective,
-                null,
-                MessageId: session.SourceMessageId,
-                ChatTurnId: session.SourceChatTurnId);
-            var publication = await PublishArchitectureDraftAsync(
-                board.Id,
-                design,
-                "The plan aligns with the approved outcome and acceptance criteria.",
-                existingSprints.Count == 0 ? 1 : existingSprints.Max(x => x.Sequence ?? 0) + 1,
-                $"delivery-planning:{request.SessionId:N}:draft",
-                source,
-                context,
-                cancellationToken);
-
-            var verification = await VerifyPublishedBacklogAsync(
-                board.Id, context, cancellationToken, publication);
-            if (!verification.IsComplete)
-                return AgentCoordinationTurnResult.Blocked(
-                    $"The architecture provider returned without a complete verifiable backlog: {verification.Summary}");
-
-            var detail = await context.Platform.Work.ReadBoardAsync(board.Id, cancellationToken);
-            var sprints = await context.Platform.Work.ListSprintsAsync(board.Id, cancellationToken);
-            var earliest = publication.Sprints.OrderBy(x => x.Ordinal).FirstOrDefault();
-            if (earliest is not null)
-            {
-                await EnsureSprintReadinessCommitmentAsync(
-                    board.Id, earliest.SprintId, context, cancellationToken);
-            }
-            var epics = detail.Items.Count(x => x.Kind == WorkItemKinds.Epic);
-            var stories = detail.Items.Count(x => x.Kind == WorkItemKinds.Story);
-            var tasks = detail.Items.Count(x => x.Kind == WorkItemKinds.Task);
-            return AgentCoordinationTurnResult.Completed(
-                $"Published the provisional backlog: {epics} outcome Epic(s), {stories} Story ticket(s), " +
-                $"{tasks} Task ticket(s), and {sprints.Count} planned sprint(s). All work remains in Backlog; " +
-                "starting a sprint still requires explicit Product Manager preflight and activation.");
-        }
-        catch (PlatformCapabilityException exception)
-        {
-            _logger.LogWarning(exception,
-                "Product delivery coordination {SessionId} encountered a recoverable platform capability failure.",
-                request.SessionId);
-            throw;
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            _logger.LogWarning(exception,
-                "Product delivery coordination {SessionId} could not advance.", request.SessionId);
-            throw;
-        }
-    }
-
-    private static bool TryReadFirstBlockingQuestion(JsonElement design, out string question)
-    {
-        question = string.Empty;
-        if (!design.TryGetProperty("plan", out var plan) ||
-            !plan.TryGetProperty("blockingQuestions", out var questions) ||
-            questions.ValueKind != JsonValueKind.Array)
-            return false;
-        question = questions.EnumerateArray()
-            .Where(x => x.ValueKind == JsonValueKind.String)
-            .Select(x => x.GetString())
-            .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? string.Empty;
-        return question.Length > 0;
-    }
-
     private static async Task<BacklogVerification> VerifyPublishedBacklogAsync(
         Guid boardId,
         AgentRuntimeContext context,
@@ -2361,20 +2264,13 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
             item.Planning.Constraints is { Count: > 0 } &&
             !string.IsNullOrWhiteSpace(item.Description);
 
-        static bool HasJuniorReadyTask(WorkItem item)
-        {
-            if (!HasCompletePlanning(item))
-                return false;
-            var requiredSections = new[]
-            {
-                "## Objective", "## Context", "## Requirements", "## Acceptance criteria",
-                "## Interfaces and data", "## Ordered implementation guidance", "## Tests",
-                "## Dependencies", "## Constraints", "## Migration and rollback",
-                "## Definition of done"
-            };
-            return requiredSections.All(section =>
-                item.Description.Contains(section, StringComparison.OrdinalIgnoreCase));
-        }
+        // Task content is checked on the typed proposal before publication. A provider may
+        // organize the same guidance in any language or layout on the published ticket.
+        static bool HasJuniorReadyTask(WorkItem item) =>
+            HasCompletePlanning(item) &&
+            item.Planning!.Requirements.All(x => !string.IsNullOrWhiteSpace(x)) &&
+            item.Planning.AcceptanceCriteria.All(x => !string.IsNullOrWhiteSpace(x)) &&
+            item.Planning.Constraints!.All(x => !string.IsNullOrWhiteSpace(x));
     }
 
     private static async Task EnsureSprintReadinessCommitmentAsync(
@@ -2481,18 +2377,23 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
             conversationId,
             incoming.TurnId,
             incoming.Attempt);
-        if (incoming.Message.Contains("Creative Direction documents are ready", StringComparison.OrdinalIgnoreCase))
+        if (incoming.Message.Contains(CreativeDocumentNotice, StringComparison.OrdinalIgnoreCase))
         {
             var ids = System.Text.RegularExpressions.Regex.Matches(incoming.Message,
                     "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
                 .Select(x => x.Value).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToList();
+            if (ids.Count != 2)
+            {
+                await turnStream.WriteDraftAsync(CreativeDocumentRequest, cancellationToken);
+                return;
+            }
             var roster = await context.Platform.ReadCompleteTeamRosterAsync(token: cancellationToken);
             var designer = roster?.Members.FirstOrDefault(x => x.Presence.Equals("Active", StringComparison.OrdinalIgnoreCase) &&
                 x.DeclaredRoleKeys.Contains("game-designer", StringComparer.OrdinalIgnoreCase));
             if (designer is not null && Guid.TryParse(designer.EmployeeId, out var designerId) && ids.Count == 2)
             {
                 await context.Platform.Communication.SendDirectMessageAsync(designerId,
-                    $"Creative Direction assigned two package documents. Request human-approved exact-file access to Narrative & World `{ids[0]}` and Art & Audio Direction `{ids[1]}`; then assemble the five-document detailed package.",
+                    $"Creative Direction assigned two package documents. Request human-approved exact-file access to Narrative & World `{ids[0]}` and Art & Audio Direction `{ids[1]}`; then assemble the five-document detailed package. " + ApprovedPackageRequest,
                     $"pm-game-design-documents:{string.Join(':', ids)}", cancellationToken);
                 await turnStream.WriteDraftAsync("I relayed both exact document IDs to the active Game Designer. Its access requests still require human approval before cross-agent collaboration or package submission.", cancellationToken);
             }
@@ -2500,14 +2401,14 @@ Keep all tickets in Backlog and leave dates, estimates, repository details, and 
                 await turnStream.WriteDraftAsync("I received the Creative Direction document IDs, but no active eligible Game Designer is available yet. The staffing commitment remains open and production remains gated.", cancellationToken);
             return;
         }
-        if (incoming.Message.Contains("Approved detailed game-design package", StringComparison.OrdinalIgnoreCase))
+        if (incoming.Message.Contains(ApprovedPackageNotice, StringComparison.OrdinalIgnoreCase))
         {
             var ids = System.Text.RegularExpressions.Regex.Matches(incoming.Message,
                     "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
                 .Select(x => Guid.Parse(x.Value)).Distinct().ToList();
             if (ids.Count < 6)
             {
-                await turnStream.WriteDraftAsync("Send the approved package ID and all five exact member artifact IDs so Product Management can request explicit read access and construct the immutable planning digest.", cancellationToken);
+                await turnStream.WriteDraftAsync(ApprovedPackageRequest, cancellationToken);
                 return;
             }
             var prior = await context.Platform.ReadOperatingStateAsync<GameVisionCharterState>(
@@ -2922,14 +2823,19 @@ Retry now. The ensure_software_team_board tool is required. Use its structured r
             await WakePlanningCommitmentAsync(request.TeamId, context, cancellationToken);
     }
 
+    private const string CreativeDocumentNotice = "Creative Direction documents are ready";
+    private const string ApprovedPackageNotice = "Approved detailed game-design package";
+    private const string CreativeDocumentRequest = "For a document handoff, send '" + CreativeDocumentNotice +
+        "' followed by two hyphenated artifact UUIDs in order, Narrative & World then Art & Audio Direction.";
+    private const string ApprovedPackageRequest = "After approval send '" + ApprovedPackageNotice +
+        "' followed by the hyphenated package UUID and all five distinct member artifact UUIDs. Access and verification are separate.";
+
     private async Task<bool> TryHandleArchitectReadinessAsync(
         CommunicationMessageReceivedEvent incoming,
         AgentRuntimeContext context,
         CancellationToken cancellationToken)
     {
-        if (!incoming.Message.Contains("onboard", StringComparison.OrdinalIgnoreCase) ||
-            !incoming.Message.Contains("ready to begin", StringComparison.OrdinalIgnoreCase) ||
-            incoming.Context is null ||
+        if (incoming.Context is null ||
             !incoming.Context.TryGetValue(CommunicationMessageContextKeys.SenderEmployeeType, out var employeeType) ||
             !employeeType.Equals("Agent", StringComparison.OrdinalIgnoreCase) ||
             !incoming.Context.TryGetValue(CommunicationMessageContextKeys.SenderOrganizationUserId, out var senderValue) ||
@@ -2938,11 +2844,18 @@ Retry now. The ensure_software_team_board tool is required. Use its structured r
             !Guid.TryParse(context.InstallationId, out var installationId))
             return false;
 
+        // A reply is a wake hint only for the exact outstanding wait. It conveys no approval.
+        var directory = await context.Platform.PersonalTodo.ListAsync(cancellationToken);
+        var pending = directory.Boards.SelectMany(b => b.Items).Where(x =>
+            x.ArchivedAt is null && x.Status == PersonalTodoStatuses.Running &&
+            x.Wait?.WaitingOnOrganizationUserId == senderId && x.Wait.Dependency is null &&
+            TryReadPlanningCommitment(x, out _)).ToArray();
+        if (pending.Length == 0) return false;
         var roster = await ReadCompleteTeamRosterAsync(context, cancellationToken);
-        if (roster.Team is null || !Guid.TryParse(roster.Team.TeamId, out var teamId))
+        if (roster.Team is null || !Guid.TryParse(roster.Team.TeamId, out var teamId) ||
+            !pending.Any(x => x.CorrelationId == $"{PlanningCommitmentPrefix}{teamId:N}"))
             return false;
-        var operatingContext = await _orchestrator.AssembleContextAsync(context, cancellationToken);
-        var organization = operatingContext.Organization;
+        var organization = await context.Platform.ReadOrganizationSnapshotAsync(cancellationToken);
         var self = organization?.People.SingleOrDefault(x =>
             x.AgentInstallationId == installationId && x.IsActive);
         var architect = organization?.People.SingleOrDefault(x => x.Id == senderId && x.IsActive);
@@ -2962,8 +2875,9 @@ Retry now. The ensure_software_team_board tool is required. Use its structured r
         if (request is null)
             return false;
 
-        _ = await EnsurePlanningCommitmentAsync(
-            teamId, wakeExisting: true, context, cancellationToken);
+        var waiting = pending.Single(x => x.CorrelationId == $"{PlanningCommitmentPrefix}{teamId:N}");
+        await context.Platform.PersonalTodo.RequeueAsync(new RequeuePersonalTodoItemRequest(
+            waiting.Id, waiting.Revision, $"planning-commitment-wake:{teamId:N}:{waiting.Revision}"), cancellationToken);
         return true;
     }
 
@@ -3201,51 +3115,6 @@ Retry now. The ensure_software_team_board tool is required. Use its structured r
                 false,
                 true,
                 participantIds),
-            cancellationToken);
-    }
-
-    private async Task<ArchitecturePublishResponse> PublishArchitectureDraftAsync(
-        Guid boardId,
-        JsonElement design,
-        string approvalRationale,
-        int firstSprintSequence,
-        string idempotencyKey,
-        AssistantCapabilityInput source,
-        AgentRuntimeContext context,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(approvalRationale))
-            throw new ArgumentException("A Product Manager planning rationale is required.");
-        if (firstSprintSequence <= 0)
-            throw new ArgumentException("The first sprint sequence must be positive.");
-        var board = await context.Platform.Work.ReadBoardAsync(boardId, cancellationToken);
-        if (!board.Board.TeamId.HasValue)
-            throw new InvalidOperationException("The architecture board is not assigned to an approved team.");
-        var roster = await ReadCompleteTeamRosterAsync(context, cancellationToken);
-        if (roster.Team is null ||
-            !Guid.TryParse(roster.Team.TeamId, out var rosterTeamId) ||
-            rosterTeamId != board.Board.TeamId.Value)
-            throw new InvalidOperationException("The architecture board does not belong to this Product Manager's team.");
-        var conversationId = Guid.TryParse(source.ConversationId, out var parsedConversationId)
-            ? parsedConversationId
-            : (Guid?)null;
-        return await context.Platform.InvokeAsync<
-            GuardedArchitecturePublishRequest,
-            ArchitecturePublishResponse>(
-            ProductManagerProfile.SoftwareArchitecturePublishCapability,
-            new GuardedArchitecturePublishRequest(
-                boardId,
-                design.Clone(),
-                new ArchitecturePublicationApproval(
-                    "Software Product Manager",
-                    approvalRationale.Trim(),
-                    DateTimeOffset.UtcNow,
-                    conversationId,
-                    source.MessageId == Guid.Empty ? null : source.MessageId),
-                idempotencyKey)
-            {
-                FirstSprintSequence = firstSprintSequence
-            },
             cancellationToken);
     }
 
