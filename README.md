@@ -1,11 +1,11 @@
 # C-Sweet Software Product Manager
 
-[Version 4.3.3](releases/4.3.3.md) · Acceptance checks integrated evidence against the required user flow and existing behavior.
+[Version 4.4.0](releases/4.4.0.md) · Project cards and direct chats share the same one-sentence manager update.
 
 [Version 4.3.2](releases/4.3.2.md) Planning requests now name the expected public artifact, required fields and approval binding. Unstructured replies receive a typed request. Published tasks can use another layout while the structured proposal and backlog checks remain in force.
 
-First-party Software Product Manager agent for C-Sweet, built on `CSweet.Agent.SDK` 5.70.0 and manifest protocol v2.
-The agent package version is `4.3.3`.
+First-party Software Product Manager agent for C-Sweet, built on `CSweet.Agent.SDK` 5.71.0 and manifest protocol v2.
+The agent package version is `4.4.0`.
 
 The configured-model lifecycle matrix is defined in
 [`evals/product-manager-lifecycle.v1.json`](evals/product-manager-lifecycle.v1.json) and must run
@@ -113,7 +113,7 @@ dotnet build CSweet.Agent.SoftwareProductManager.slnx
 dotnet test CSweet.Agent.SoftwareProductManager.slnx
 ```
 
-Requirements are .NET 10, `CSweet.Agent.SDK` 5.70.0, `CSweet.Memory`, an approved protocol-v2 installation, an active managing employee, and the grants in [GRANTS.md](GRANTS.md).
+Requirements are .NET 10, `CSweet.Agent.SDK` 5.71.0, `CSweet.Memory`, an approved protocol-v2 installation, an active managing employee, and the grants in [GRANTS.md](GRANTS.md).
 
 ## SDK 5.0.2 authoring contract
 
