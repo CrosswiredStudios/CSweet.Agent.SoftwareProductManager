@@ -1,5 +1,7 @@
 # C-Sweet Software Product Manager
 
+[Version 4.5.0](releases/4.5.0.md) uses SDK 5.80.0 for shared ticket discussions and recovery within existing permissions.
+
 [Version 4.4.1](releases/4.4.1.md) · Bind manager questions to the current requirement and check the answer before continuing. Unlinked personal reminders remain with the team. Repeated deliveries preserve the recorded answer.
 
 [Version 4.4.0](releases/4.4.0.md) · Project cards and direct chats share the same one-sentence manager update.
